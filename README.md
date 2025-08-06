@@ -28,7 +28,7 @@ AWS S3を使用したファイルバックアップツールです。GUIイン�
 
 1. リポジトリをクローン
 ```bash
-git clone https://github.com/yourusername/aws-backup-tool.git
+git clone https://github.com/wellod789/aws_s3_bk_tool.git
 cd aws-backup-tool
 ```
 
