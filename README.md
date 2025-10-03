@@ -241,4 +241,4 @@ MIT License
 
 ## サポート
 
-問題が発生した場合は、[Issues](https://github.com/wellod789/aws_s3_bk_tool/issues)で報告してください。 
+問題が発生した場合は、[Issues](https://github.com/wellod789/aws_s3_bk_tool/issues)で報告してください。
