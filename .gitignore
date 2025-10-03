@@ -25,40 +25,36 @@ MANIFEST
 venv/
 env/
 ENV/
-env.bak/
-venv.bak/
 
 # IDE
 .vscode/
 .idea/
 *.swp
 *.swo
-*~
 
 # OS
 .DS_Store
-.DS_Store?
-._*
-.Spotlight-V100
-.Trashes
-ehthumbs.db
 Thumbs.db
 
-# AWS
+# AWS認証情報（セキュリティ上重要）
 config.py
-.aws/
-credentials
+*.pem
+*.key
 
-# Logs
+# 環境変数設定ファイル（機密情報含む）
+setup_env_vars.bat
+setup_env_vars.ps1
+start_app.bat
+backup_tool_start_secure.bat
+backup_tool_start_secure.sh
+
+# ログファイル
 *.log
-logs/
 
-# Temporary files
+# 一時ファイル
 *.tmp
 *.temp
-temp/
-tmp/
 
-# Backup files
+# バックアップファイル
 *.bak
-*.backup 
+*.backup
