@@ -2,11 +2,14 @@
 # このファイルをconfig.pyにコピーして、実際の値を設定してください
 
 # AWS認証情報
-AWS_ACCESS_KEY_ID = 'your-access-key-id'  # あなたのAWSアクセスキーに変更
-AWS_SECRET_ACCESS_KEY = 'your-secret-access-key'  # あなたのAWSシークレットキーに変更
+# 注: config.pyでの認証情報設定は無効化されました。
+# 環境変数またはAWS CLIの設定を使用してください。
+# AWS_ACCESS_KEY_ID = 'your-access-key-id'
+# AWS_SECRET_ACCESS_KEY = 'your-secret-access-key'
+
 
 # S3バケット情報
 BUCKET_NAME = 'your-bucket-name'  # あなたのS3バケット名に変更
 
 # アップロード設定
-UPLOAD_DIR = ""  # バックアップするローカルディレクトリのパス（GUIで選択できるように空にする） 
+UPLOAD_DIR = ""  # バックアップするローカルディレクトリのパス（GUIで選択できるように空にする）

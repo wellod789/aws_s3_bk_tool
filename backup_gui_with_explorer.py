@@ -19,11 +19,13 @@ def load_secure_config():
     upload_dir = os.getenv('AWS_S3_UPLOAD_DIR', '')
     
     # 環境変数が設定されていない場合のみconfig.pyを読み込み
+    # 注: config.pyからの認証情報読み込みは無効化されました
     if not aws_access_key_id or not aws_secret_access_key:
         try:
-            from config import AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, BUCKET_NAME, UPLOAD_DIR
-            aws_access_key_id = aws_access_key_id or AWS_ACCESS_KEY_ID
-            aws_secret_access_key = aws_secret_access_key or AWS_SECRET_ACCESS_KEY
+            from config import BUCKET_NAME, UPLOAD_DIR
+            # 認証情報は読み込まない
+            # aws_access_key_id = aws_access_key_id or AWS_ACCESS_KEY_ID
+            # aws_secret_access_key = aws_secret_access_key or AWS_SECRET_ACCESS_KEY
             bucket_name = bucket_name or BUCKET_NAME
             upload_dir = upload_dir or UPLOAD_DIR
         except ImportError:
@@ -87,6 +89,7 @@ current_bucket = None
 current_path = ""
 object_list = []
 download_history = []  # ダウンロード履歴
+next_continuation_token = None  # ページネーション用トークン
 
 # キャッシュ用変数
 buckets_cache = []
@@ -132,13 +135,15 @@ def list_buckets_async(callback=None):
     thread.daemon = True
     thread.start()
 
-def list_objects(bucket_name, prefix="", max_items=1000):
+def list_objects(bucket_name, prefix="", max_items=1000, continuation_token=None):
     """S3オブジェクト一覧を取得（ページネーション対応・高速化）"""
     try:
         objects = []
         folders = []
-        continuation_token = None
+        # continuation_tokenは引数から取得
+        
         total_count = 0
+        next_token = None
         
         while True:
             # キャンセルチェック
@@ -211,16 +216,17 @@ def list_objects(bucket_name, prefix="", max_items=1000):
             
             # 最大アイテム数に達した場合は停止
             if total_count >= max_items:
+                next_token = continuation_token
                 break
         
         result = folders + objects
         print(f"取得完了: フォルダ {len(folders)}個, ファイル {len(objects)}個 (合計: {len(result)}個)")
-        return result
+        return result, next_token
         
     except Exception as e:
         print(f"エラー: {e}")
         messagebox.showerror("エラー", f"オブジェクト一覧の取得に失敗しました: {e}")
-        return []
+        return [], None
 
 def format_size(size_bytes):
     """バイトサイズを人間が読みやすい形式に変換"""
@@ -574,7 +580,20 @@ def check_config():
     warnings = []
     
     # 認証情報のチェック
-    if not aws_access_key_id or not aws_secret_access_key:
+    has_credentials = False
+    if aws_access_key_id and aws_secret_access_key:
+        has_credentials = True
+    else:
+        # 環境変数がない場合はboto3のセッションで確認
+        try:
+            session = boto3.Session()
+            creds = session.get_credentials()
+            if creds and creds.access_key:
+                has_credentials = True
+        except:
+            pass
+
+    if not has_credentials:
         warnings.append(
             "AWS認証情報が設定されていません。\n"
             "以下のいずれかの方法で設定してください：\n"
@@ -584,14 +603,15 @@ def check_config():
         )
     
     # バケット名のチェック
-    if not bucket_name:
-        warnings.append("S3バケット名が設定されていません。")
+    # if not bucket_name:
+    #     warnings.append("S3バケット名が設定されていません。")
     
     # セキュリティ警告
     if os.path.exists('config.py'):
         warnings.append(
             "⚠️ セキュリティ警告: config.pyファイルが検出されました。\n"
-            "認証情報は環境変数またはAWS CLI設定の使用を推奨します。"
+            "現在、config.pyからの認証情報の読み込みは無効化されています。\n"
+            "認証情報は環境変数またはAWS CLI設定を使用してください。"
         )
     
     # 警告を表示
@@ -621,7 +641,7 @@ def update_gui(message):
     root.update_idletasks()
 
 # ローカルディレクトリ内のファイルをS3にアップロード
-def upload_files(directory, s3_path_prefix, storage_class):
+def upload_files(directory, s3_path_prefix, storage_class, is_sync_mode=False):
     global paused, cancel_backup
     
     if not os.path.exists(directory):
@@ -631,18 +651,73 @@ def upload_files(directory, s3_path_prefix, storage_class):
     bucket_name_input = bucket_combo_backup.get().strip()
     
     files_count = 0
+    skipped_count = 0
     total_files = sum([len(files) for _, _, files in os.walk(directory)])
     
-    update_gui(f"合計 {total_files} ファイルをバックアップします...")
+    # 同期モードの場合、既存のS3オブジェクト情報を取得
+    s3_objects_map = {}
+    if is_sync_mode:
+        update_gui("S3上の既存ファイルをスキャン中...")
+        try:
+            # プレフィックスが空でない場合はスラッシュを追加
+            prefix = s3_path_prefix
+            if prefix and not prefix.endswith('/'):
+                prefix += '/'
+            
+            paginator = s3_client.get_paginator('list_objects_v2')
+            pages = paginator.paginate(Bucket=bucket_name_input, Prefix=prefix)
+            
+            for page in pages:
+                if 'Contents' in page:
+                    for obj in page['Contents']:
+                        s3_objects_map[obj['Key']] = {
+                            'Size': obj['Size'],
+                            'LastModified': obj['LastModified']
+                        }
+            print(f"既存ファイルスキャン完了: {len(s3_objects_map)}件")
+        except Exception as e:
+            print(f"既存ファイルスキャンエラー（同期モード無効化）: {e}")
+            # エラー時は同期モードを無効化して続行するか、エラーにするか
+            # ここではログを出して続行（全アップロードになる可能性あり）
+    
+    update_gui(f"合計 {total_files} ファイルをバックアップします... (同期モード: {'ON' if is_sync_mode else 'OFF'})")
     
     for root_dir, dirs, files in os.walk(directory):
         for file in files:
             if cancel_backup:
-                return files_count
+                return files_count, skipped_count
                 
             local_path = os.path.join(root_dir, file)
             relative_path = os.path.relpath(local_path, directory)
-            s3_path = f'{s3_path_prefix}/{relative_path}'
+            # Windowsのパス区切りをS3用に変換
+            relative_path_s3 = relative_path.replace(os.sep, '/')
+            
+            # S3パスの構築（空の要素を除外して結合）
+            parts = [p.strip('/') for p in [s3_path_prefix, relative_path_s3] if p and p.strip('/')]
+            s3_path = '/'.join(parts)
+            
+            # 同期モードのチェック
+            if is_sync_mode:
+                if s3_path in s3_objects_map:
+                    s3_obj = s3_objects_map[s3_path]
+                    local_stat = os.stat(local_path)
+                    local_size = local_stat.st_size
+                    # タイムゾーンを考慮して比較（S3はUTC）
+                    # 簡易的にサイズと更新時刻（ローカルが古ければスキップ）で判定
+                    # ここではサイズが同じならスキップという簡易ロジックにするか、
+                    # 更新時刻も見るか。S3のLastModifiedはアップロード時刻なので、
+                    # ローカルのmtimeと比較するのは厳密には難しい（S3にmtimeメタデータがない場合）。
+                    # 一般的なバックアップツールとして、サイズが異なればアップロード、
+                    # サイズが同じならスキップ（またはハッシュ比較だが重い）とするのが安全かつ高速。
+                    # 今回は「サイズが異なる」または「S3に存在しない」場合にアップロードとします。
+                    
+                    if s3_obj['Size'] == local_size:
+                        print(f"スキップ（変更なし）: {relative_path}")
+                        skipped_count += 1
+                        # GUI更新（高速すぎるので間引くか、スキップ数だけ表示）
+                        if skipped_count % 10 == 0:
+                            root.after(0, update_gui, f"スキップ中... ({skipped_count}件済)")
+                        continue
             
             # ファイルのアップロード（リトライ機能付き）
             upload_success = False
@@ -652,7 +727,7 @@ def upload_files(directory, s3_path_prefix, storage_class):
             while not upload_success and not cancel_backup:
                 try:
                     # GUIの更新（メインスレッドで実行）
-                    root.after(0, update_gui, f"アップロード中 ({files_count+1}/{total_files}): {relative_path}")
+                    root.after(0, update_gui, f"アップロード中 ({files_count+1}/{total_files - skipped_count}): {relative_path}")
                     print(f"アップロード中: {s3_path}")
                     
                     # 一時停止を確認
@@ -660,7 +735,7 @@ def upload_files(directory, s3_path_prefix, storage_class):
                         time.sleep(0.5)
                     
                     if cancel_backup:
-                        return files_count
+                        return files_count, skipped_count
                     
                     # S3にアップロード
                     s3_client.upload_file(
@@ -692,7 +767,7 @@ def upload_files(directory, s3_path_prefix, storage_class):
                         # 待機時間のカウントダウン表示
                         for i in range(wait_time):
                             if cancel_backup:
-                                return files_count
+                                return files_count, skipped_count
                             if i % 5 == 0:  # 5秒ごとにメッセージ更新
                                 remaining = wait_time - i
                                 if initial_retry_count < 5:
@@ -703,7 +778,7 @@ def upload_files(directory, s3_path_prefix, storage_class):
                                         f"次のリトライまで {remaining} 秒... (拡張リトライ {extended_retry_count}回目)")
                             time.sleep(1)
     
-    return files_count
+    return files_count, skipped_count
 
 # バックアップ処理を別スレッドで実行
 def backup_worker():
@@ -712,15 +787,17 @@ def backup_worker():
     s3_path_prefix = s3_path_entry.get()  # 入力されたS3パス
     storage_class_key = selected_storage_class.get()
     storage_class = storage_classes[storage_class_key]  # 選択されたストレージクラス
+    is_sync = sync_mode.get()  # 同期モードの状態を取得
     
     try:
-        files_count = upload_files(upload_dir, s3_path_prefix, storage_class)
+        files_count, skipped_count = upload_files(upload_dir, s3_path_prefix, storage_class, is_sync)
         if cancel_backup:
             root.after(0, update_gui, "バックアップがキャンセルされました。")
             root.after(0, lambda: messagebox.showinfo("キャンセル", "バックアップがキャンセルされました。"))
         else:
-            root.after(0, update_gui, f"バックアップが完了しました！ {files_count}ファイルをアップロードしました。")
-            root.after(0, lambda: messagebox.showinfo("完了", f"バックアップが完了しました！\n{files_count}ファイルをアップロードしました。\n保存方法: {storage_class_key}"))
+            msg = f"バックアップが完了しました！\nアップロード: {files_count}ファイル\nスキップ: {skipped_count}ファイル"
+            root.after(0, update_gui, f"完了！ アップロード: {files_count}, スキップ: {skipped_count}")
+            root.after(0, lambda: messagebox.showinfo("完了", f"{msg}\n保存方法: {storage_class_key}"))
     except Exception as e:
         root.after(0, update_gui, f"エラーが発生しました: {e}")
         root.after(0, lambda: messagebox.showerror("エラー", f"エラーが発生しました: {e}"))
@@ -820,13 +897,173 @@ def select_local_dir():
         
         update_gui(f"バックアップ元フォルダ: {folder_path}")
 
+        update_gui(f"バックアップ元フォルダ: {folder_path}")
+
+# S3フォルダ選択ダイアログ
+class S3FolderSelectionDialog(tk.Toplevel):
+    """S3フォルダ選択用ダイアログ"""
+    def __init__(self, parent, bucket_name, initial_path=""):
+        super().__init__(parent)
+        self.title("S3保存先フォルダを選択")
+        self.geometry("500x400")
+        self.bucket_name = bucket_name
+        self.current_path = initial_path
+        self.result = None
+        
+        # モーダル設定
+        self.transient(parent)
+        self.grab_set()
+        
+        # 上部フレーム（パス表示と移動）
+        top_frame = tk.Frame(self, padx=10, pady=5)
+        top_frame.pack(fill=tk.X)
+        
+        tk.Button(top_frame, text="↑", command=self.go_up).pack(side=tk.LEFT)
+        
+        self.path_var = tk.StringVar(value=self.current_path)
+        tk.Entry(top_frame, textvariable=self.path_var, state="readonly").pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5)
+        
+        # リストフレーム
+        list_frame = tk.Frame(self, padx=10, pady=5)
+        list_frame.pack(fill=tk.BOTH, expand=True)
+        
+        # Treeview
+        self.tree = ttk.Treeview(list_frame, columns=("name",), show="tree", selectmode="browse")
+        self.tree.heading("#0", text="フォルダ名")
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        
+        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        
+        self.tree.bind("<Double-1>", self.on_double_click)
+        
+        # ボタンフレーム
+        btn_frame = tk.Frame(self, padx=10, pady=10)
+        btn_frame.pack(fill=tk.X, side=tk.BOTTOM)
+        
+        tk.Button(btn_frame, text="キャンセル", command=self.destroy).pack(side=tk.RIGHT, padx=5)
+        tk.Button(btn_frame, text="このフォルダを選択", command=self.on_select, bg="#0078D7", fg="white").pack(side=tk.RIGHT, padx=5)
+        
+        # 初期読み込み
+        self.load_folders()
+        
+        # ウィンドウ位置調整
+        self.update_idletasks()
+        width = self.winfo_width()
+        height = self.winfo_height()
+        x = (self.winfo_screenwidth() // 2) - (width // 2)
+        y = (self.winfo_screenheight() // 2) - (height // 2)
+        self.geometry('{}x{}+{}+{}'.format(width, height, x, y))
+
+    def load_folders(self):
+        """フォルダ一覧を読み込む"""
+        # Treeviewクリア
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+            
+        # ローディング表示
+        loading_item = self.tree.insert("", "end", text="読み込み中...")
+        self.update()
+        
+        try:
+            # S3からフォルダ一覧を取得
+            # list_objects関数を再利用したいが、GUI更新などが絡むため簡易的に実装
+            prefix = self.current_path
+            if prefix and not prefix.endswith('/'):
+                prefix += '/'
+            
+            paginator = s3_client.get_paginator('list_objects_v2')
+            result = paginator.paginate(Bucket=self.bucket_name, Prefix=prefix, Delimiter='/')
+            
+            self.tree.delete(loading_item)
+            
+            folders = []
+            for page in result:
+                if 'CommonPrefixes' in page:
+                    for p in page['CommonPrefixes']:
+                        folder_path = p['Prefix']
+                        folder_name = folder_path.rstrip('/').split('/')[-1]
+                        folders.append((folder_name, folder_path))
+            
+            if not folders:
+                self.tree.insert("", "end", text="(サブフォルダなし)")
+            else:
+                for name, path in folders:
+                    self.tree.insert("", "end", text=f"📁 {name}", values=(path,))
+                    
+        except Exception as e:
+            try:
+                self.tree.delete(loading_item)
+            except:
+                pass
+            messagebox.showerror("エラー", f"フォルダ一覧の取得に失敗しました: {e}")
+
+    def go_up(self):
+        """上の階層へ"""
+        if not self.current_path:
+            return
+            
+        if self.current_path.endswith('/'):
+            path = self.current_path[:-1]
+        else:
+            path = self.current_path
+            
+        parent = os.path.dirname(path)
+        if parent:
+            parent = parent.replace('\\', '/') + '/'
+        else:
+            parent = ""
+            
+        self.current_path = parent
+        self.path_var.set(self.current_path)
+        self.load_folders()
+
+    def on_double_click(self, event):
+        """フォルダダブルクリック時"""
+        selection = self.tree.selection()
+        if not selection:
+            return
+            
+        item = selection[0]
+        values = self.tree.item(item, "values")
+        if values:
+            new_path = values[0]
+            self.current_path = new_path
+            self.path_var.set(self.current_path)
+            self.load_folders()
+
+    def on_select(self):
+        """選択ボタン押下時"""
+        # 選択されているアイテムがあれば、そのパスを使用
+        selection = self.tree.selection()
+        if selection:
+            item = selection[0]
+            values = self.tree.item(item, "values")
+            if values:
+                self.result = values[0]
+                self.destroy()
+                return
+
+        # 選択がなければ現在のパスを使用
+        self.result = self.current_path
+        self.destroy()
+
 # バケット内のパス選択ダイアログ
 def select_s3_path():
-    # S3保存先パスを入力
-    folder_path = filedialog.askdirectory(title="S3保存先フォルダを選択")  # フォルダ選択ダイアログ
-    if folder_path:
-        s3_path_entry.delete(0, tk.END)  # 既存のパスを消去
-        s3_path_entry.insert(0, folder_path)  # 選択したパスを入力フィールドに設定
+    bucket = bucket_combo_backup.get()
+    if not bucket or bucket == "読み込み中...":
+        messagebox.showwarning("警告", "先にバケットを選択してください。")
+        return
+
+    current_val = s3_path_entry.get()
+    
+    dialog = S3FolderSelectionDialog(root, bucket, current_val)
+    root.wait_window(dialog)
+    
+    if dialog.result is not None:
+        s3_path_entry.delete(0, tk.END)
+        s3_path_entry.insert(0, dialog.result)
 
 # メインのタブコントロールを作成
 notebook = ttk.Notebook(root)
@@ -957,6 +1194,11 @@ cancel_button.pack(side=tk.LEFT, padx=5)
 pause_button = tk.Button(button_frame, text="一時停止/再開", font=("Arial", 12), command=toggle_pause)
 pause_button.pack(side=tk.LEFT, padx=5)
 
+# 同期モード（変更分のみ）チェックボックス
+sync_mode = tk.BooleanVar(value=False)
+sync_check = tk.Checkbutton(button_frame, text="同期モード（変更分のみ）", variable=sync_mode, font=("Arial", 12))
+sync_check.pack(side=tk.LEFT, padx=10)
+
 # === S3ブラウザタブの内容 ===
 # ブラウザ用のフレーム
 browser_top_frame = tk.Frame(browser_frame)
@@ -972,6 +1214,10 @@ bucket_combo.bind('<<ComboboxSelected>>', lambda event: on_bucket_selected())
 
 refresh_buckets_button = tk.Button(browser_top_frame, text="更新", font=("Arial", 10), command=lambda: refresh_buckets())
 refresh_buckets_button.pack(side=tk.LEFT, padx=5)
+
+# 上の階層へボタン
+up_button = tk.Button(browser_top_frame, text="↑", font=("Arial", 10), command=lambda: go_up_level())
+up_button.pack(side=tk.LEFT, padx=2)
 
 # パス表示
 path_label = tk.Label(browser_top_frame, text="パス:", font=("Arial", 12))
@@ -995,18 +1241,17 @@ tree_frame = tk.Frame(browser_frame)
 tree_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
 # Treeviewの作成
+# Treeviewの作成
 columns = ('name', 'size', 'last_modified', 'storage_class')
-tree = ttk.Treeview(tree_frame, columns=columns, show='tree headings', height=15)
+tree = ttk.Treeview(tree_frame, columns=columns, show='tree headings', height=15, displaycolumns=('size', 'last_modified', 'storage_class'))
 
 # 列の設定
 tree.heading('#0', text='名前', anchor='w')
-tree.heading('name', text='名前', anchor='w')
 tree.heading('size', text='サイズ', anchor='w')
 tree.heading('last_modified', text='最終更新', anchor='w')
 tree.heading('storage_class', text='ストレージクラス', anchor='w')
 
 tree.column('#0', width=300, minwidth=200)
-tree.column('name', width=300, minwidth=200)
 tree.column('size', width=100, minwidth=80)
 tree.column('last_modified', width=150, minwidth=120)
 tree.column('storage_class', width=120, minwidth=100)
@@ -1025,6 +1270,9 @@ browser_button_frame.pack(fill=tk.X, padx=10, pady=5)
 # ブラウザ用のボタン
 refresh_button = tk.Button(browser_button_frame, text="更新", font=("Arial", 12), command=lambda: refresh_objects_async())
 refresh_button.pack(side=tk.LEFT, padx=5)
+
+upload_button = tk.Button(browser_button_frame, text="アップロード", font=("Arial", 12), bg="#E1F5FE", command=lambda: upload_from_browser())
+upload_button.pack(side=tk.LEFT, padx=5)
 
 download_button = tk.Button(browser_button_frame, text="ダウンロード", font=("Arial", 12), command=lambda: download_selected())
 download_button.pack(side=tk.LEFT, padx=5)
@@ -1053,6 +1301,20 @@ cancel_load_button = tk.Button(browser_button_frame, text="キャンセル", fon
                               command=lambda: cancel_object_loading(), state=tk.DISABLED)
 cancel_load_button.pack(side=tk.LEFT, padx=5)
 
+# ページネーション用ボタン（初期は非表示）
+pagination_frame = tk.Frame(browser_frame)
+pagination_frame.pack(fill=tk.X, padx=10, pady=2)
+
+load_more_button = tk.Button(pagination_frame, text="次の1000件を表示", font=("Arial", 11), 
+                            command=lambda: load_more_objects())
+show_all_button = tk.Button(pagination_frame, text="全て読み込む", font=("Arial", 11), 
+                           command=lambda: load_all_objects())
+show_all_button.pack(side=tk.LEFT, padx=5)
+
+# 件数表示ラベル
+count_label = tk.Label(pagination_frame, text="表示: 0 / 合計: -", font=("Arial", 11))
+count_label.pack(side=tk.RIGHT, padx=10)
+
 # ブラウザ用のイベントハンドラー
 def on_bucket_selected():
     """バケットが選択された時の処理"""
@@ -1063,7 +1325,7 @@ def on_bucket_selected():
         # パスをリセット
         path_entry.delete(0, tk.END)
         # オブジェクト一覧を更新
-        refresh_objects()
+        refresh_objects_async()
 
 def refresh_buckets():
     """バケット一覧を更新（非同期版）"""
@@ -1089,6 +1351,28 @@ def refresh_buckets():
     # 非同期でバケット一覧を取得
     list_buckets_async(on_buckets_loaded)
 
+def go_up_level():
+    """上の階層へ移動"""
+    current_path_val = path_entry.get().strip()
+    if not current_path_val:
+        return
+    
+    # 末尾のスラッシュを削除して親ディレクトリを取得
+    if current_path_val.endswith('/'):
+        current_path_val = current_path_val[:-1]
+    
+    parent = os.path.dirname(current_path_val)
+    
+    # 親ディレクトリが空でない場合はスラッシュを追加
+    if parent:
+        parent = parent.replace('\\', '/') + '/'
+    else:
+        parent = ""
+        
+    path_entry.delete(0, tk.END)
+    path_entry.insert(0, parent)
+    refresh_objects_async()
+
 def refresh_objects():
     """オブジェクト一覧を更新（同期版）"""
     if not current_bucket:
@@ -1098,7 +1382,9 @@ def refresh_objects():
     current_path = path_entry.get()
     
     try:
-        object_list = list_objects(current_bucket, current_path)
+        # 同期版はページネーションなしで1000件まで（または全て？）
+        # ここでは簡易的に1000件までとする
+        object_list, _ = list_objects(current_bucket, current_path)
         
         # Treeviewをクリア
         for item in tree.get_children():
@@ -1138,6 +1424,9 @@ def refresh_objects_async():
     refresh_button.config(state=tk.DISABLED, text="読み込み中...")
     cancel_load_button.config(state=tk.NORMAL)
     
+    # 件数表示をリセット
+    count_label.config(text="表示: 0 / 合計: 集計中...")
+    
     # プログレスバーを表示
     progress_bar.pack(fill=tk.X, pady=2)
     progress_label.pack(pady=2)
@@ -1146,12 +1435,15 @@ def refresh_objects_async():
     
     def worker():
         try:
-            global current_path, object_list, loading_cancelled
+            global current_path, object_list, loading_cancelled, next_continuation_token
             current_path = path_entry.get()
             
-            # 段階的読み込み（最初は1000個、必要に応じて追加読み込み）
-            max_items = 1000  # 最初は1000個まで
-            object_list = list_objects(current_bucket, current_path, max_items)
+            # 段階的読み込み（最初は1000個）
+            max_items = 1000
+            new_objects, next_token = list_objects(current_bucket, current_path, max_items)
+            
+            object_list = new_objects
+            next_continuation_token = next_token
             
             if loading_cancelled:
                 return
@@ -1179,16 +1471,34 @@ def refresh_objects_async():
                         ))
                 
                 # 大量データの場合は情報と追加読み込みボタンを表示
-                if len(object_list) >= 1000:
+                print(f"Next Token: {next_continuation_token}")  # Debug
+                
+                # ボタンは常に表示（状態を切り替え）
+                load_more_button.pack(side=tk.LEFT, padx=5)
+                show_all_button.pack(side=tk.LEFT, padx=5)
+                
+                if next_continuation_token:
+                    load_more_button.config(state=tk.NORMAL)
+                    show_all_button.config(state=tk.NORMAL)
                     tree.insert('', 'end', text="ℹ️ 情報", values=(
-                        f"最初の{len(object_list)}個を表示中（全オブジェクトを読み込むには「さらに読み込み」をクリック）", "", "", ""
+                        f"現在の表示数: {len(object_list)}個（続きがあります）", "", "", ""
                     ))
+                else:
+                    load_more_button.config(state=tk.DISABLED)
+                    show_all_button.config(state=tk.DISABLED)
                 
                 refresh_button.config(state=tk.NORMAL, text="更新")
                 cancel_load_button.config(state=tk.DISABLED)
+                
+                # 現在の表示数を更新
+                update_count_label(len(object_list), None)
+                
                 print(f"バケット: {current_bucket}, パス: {current_path or '/'}, オブジェクト数: {len(object_list)}")
             
             root.after(0, update_gui)
+            
+            # 合計件数をバックグラウンドで集計
+            count_total_objects_async(current_bucket, current_path)
             
         except Exception as e:
             def show_error():
@@ -1209,6 +1519,219 @@ def refresh_objects_async():
     loading_thread = threading.Thread(target=worker)
     loading_thread.daemon = True
     loading_thread.start()
+
+def load_more_objects():
+    """続きのオブジェクトを読み込む"""
+    global loading_cancelled, loading_thread
+    
+    # ボタン制御
+    load_more_button.config(state=tk.DISABLED)
+    show_all_button.config(state=tk.DISABLED)
+    refresh_button.config(state=tk.DISABLED)
+    cancel_load_button.config(state=tk.NORMAL)
+    
+    # プログレスバー
+    progress_bar.pack(fill=tk.X, pady=2)
+    progress_label.pack(pady=2)
+    progress_bar.start()
+    progress_label.config(text="続きを読み込み中...")
+    
+    loading_cancelled = False
+    
+    def worker():
+        global object_list, next_continuation_token
+        try:
+            new_objects, next_token = list_objects(current_bucket, current_path, 1000, next_continuation_token)
+            
+            if loading_cancelled:
+                return
+            
+            # リストに追加
+            object_list.extend(new_objects)
+            next_continuation_token = next_token
+            
+            def update_gui():
+                progress_bar.stop()
+                progress_bar.pack_forget()
+                progress_label.pack_forget()
+                
+                # Treeviewに追加分を挿入
+                # 既存の「情報」行を削除
+                for item in tree.get_children():
+                    if tree.item(item)['text'] == "ℹ️ 情報":
+                        tree.delete(item)
+                
+                for obj in new_objects:
+                    if obj['type'] == 'folder':
+                        tree.insert('', 'end', text=f"📁 {obj['name']}", values=(
+                            obj['name'], obj['size'], obj['last_modified'], obj['storage_class']
+                        ))
+                    else:
+                        tree.insert('', 'end', text=f"📄 {obj['name']}", values=(
+                            obj['name'], obj['size'], obj['last_modified'], obj['storage_class']
+                        ))
+                
+                # ボタン状態更新
+                if next_continuation_token:
+                    load_more_button.config(state=tk.NORMAL)
+                    show_all_button.config(state=tk.NORMAL)
+                    tree.insert('', 'end', text="ℹ️ 情報", values=(
+                        f"現在の表示数: {len(object_list)}個（続きがあります）", "", "", ""
+                    ))
+                else:
+                    load_more_button.pack_forget()
+                    show_all_button.pack_forget()
+                
+                refresh_button.config(state=tk.NORMAL)
+                cancel_load_button.config(state=tk.DISABLED)
+                
+                # 表示数を更新
+                update_count_label(len(object_list), None)
+            
+            root.after(0, update_gui)
+            
+        except Exception as e:
+            root.after(0, lambda: messagebox.showerror("エラー", f"読み込みに失敗しました: {e}"))
+            root.after(0, lambda: refresh_button.config(state=tk.NORMAL))
+            root.after(0, lambda: cancel_load_button.config(state=tk.DISABLED))
+
+    loading_thread = threading.Thread(target=worker)
+    loading_thread.daemon = True
+    loading_thread.start()
+
+def load_all_objects():
+    """残りのオブジェクトを全て読み込む"""
+    global loading_cancelled, loading_thread
+    
+    # ボタン制御
+    load_more_button.config(state=tk.DISABLED)
+    show_all_button.config(state=tk.DISABLED)
+    refresh_button.config(state=tk.DISABLED)
+    cancel_load_button.config(state=tk.NORMAL)
+    
+    # プログレスバー
+    progress_bar.pack(fill=tk.X, pady=2)
+    progress_label.pack(pady=2)
+    progress_bar.start()
+    progress_label.config(text="全て読み込み中... (時間がかかる場合があります)")
+    
+    loading_cancelled = False
+    
+    def worker():
+        global object_list, next_continuation_token
+        try:
+            while next_continuation_token and not loading_cancelled:
+                # 1000件ずつ取得してはGUI更新（ユーザー体験のため）
+                new_objects, next_token = list_objects(current_bucket, current_path, 1000, next_continuation_token)
+                
+                object_list.extend(new_objects)
+                next_continuation_token = next_token
+                
+                # GUI更新（途中経過）
+                def update_gui_chunk(chunk_objects):
+                    # 既存の「情報」行を削除
+                    for item in tree.get_children():
+                        if tree.item(item)['text'] == "ℹ️ 情報":
+                            tree.delete(item)
+                            
+                    for obj in chunk_objects:
+                        if obj['type'] == 'folder':
+                            tree.insert('', 'end', text=f"📁 {obj['name']}", values=(
+                                obj['name'], obj['size'], obj['last_modified'], obj['storage_class']
+                            ))
+                        else:
+                            tree.insert('', 'end', text=f"📄 {obj['name']}", values=(
+                                obj['name'], obj['size'], obj['last_modified'], obj['storage_class']
+                            ))
+                    
+                    progress_label.config(text=f"読み込み中... (現在 {len(object_list)} 個)")
+                
+                root.after(0, update_gui_chunk, new_objects)
+                
+                # 少し待機（UIフリーズ防止）
+                time.sleep(0.1)
+            
+            def finish_loading():
+                progress_bar.stop()
+                progress_bar.pack_forget()
+                progress_label.pack_forget()
+                
+                load_more_button.pack_forget()
+                show_all_button.pack_forget()
+                
+                refresh_button.config(state=tk.NORMAL)
+                cancel_load_button.config(state=tk.DISABLED)
+                
+                if loading_cancelled:
+                    messagebox.showinfo("キャンセル", "読み込みを中断しました。")
+                else:
+                    messagebox.showinfo("完了", f"全てのオブジェクトを読み込みました。\n合計: {len(object_list)}個")
+                
+                # 表示数を更新
+                update_count_label(len(object_list), len(object_list))
+            
+            root.after(0, finish_loading)
+            
+        except Exception as e:
+            root.after(0, lambda: messagebox.showerror("エラー", f"読み込みに失敗しました: {e}"))
+            root.after(0, lambda: refresh_button.config(state=tk.NORMAL))
+            root.after(0, lambda: cancel_load_button.config(state=tk.DISABLED))
+
+    loading_thread = threading.Thread(target=worker)
+    loading_thread.daemon = True
+    loading_thread.start()
+
+# 合計件数保持用
+current_total_count = None
+
+def update_count_label(displayed_count, total_count=None):
+    """件数表示ラベルを更新"""
+    global current_total_count
+    
+    if total_count is not None:
+        current_total_count = total_count
+    
+    total_str = f"{current_total_count}" if current_total_count is not None else "集計中..."
+    count_label.config(text=f"表示: {displayed_count} / 合計: {total_str}")
+
+def count_total_objects_async(bucket_name, prefix):
+    """バックグラウンドで合計オブジェクト数をカウント"""
+    global current_total_count
+    current_total_count = None  # リセット
+    
+    def worker():
+        try:
+            count = 0
+            paginator = s3_client.get_paginator('list_objects_v2')
+            # フォルダ自体は除外するロジックが必要だが、簡易的にKeyCountの合計とする
+            # 正確には list_objects 関数と同様のフィルタリングが必要だが、
+            # パフォーマンス優先で簡易カウントにするか、正確さを取るか。
+            # ここでは正確さを重視してフィルタリングするが、メモリ節約のためジェネレータ的に処理
+            
+            # プレフィックスの調整
+            search_prefix = prefix
+            
+            for page in paginator.paginate(Bucket=bucket_name, Prefix=search_prefix, Delimiter='/'):
+                # フォルダ（CommonPrefixes）の数
+                if 'CommonPrefixes' in page:
+                    count += len(page['CommonPrefixes'])
+                
+                # ファイル（Contents）の数
+                if 'Contents' in page:
+                    for obj in page['Contents']:
+                        if obj['Key'] != search_prefix:  # フォルダ自体は除外
+                            count += 1
+            
+            # GUI更新
+            root.after(0, lambda: update_count_label(len(object_list), count))
+            
+        except Exception as e:
+            print(f"カウントエラー: {e}")
+            root.after(0, lambda: count_label.config(text=f"表示: {len(object_list)} / 合計: エラー"))
+
+    thread = threading.Thread(target=worker)
+    thread.daemon = True
+    thread.start()
 
 def cancel_object_loading():
     """オブジェクト読み込みをキャンセル"""
@@ -1231,21 +1754,244 @@ def cancel_object_loading():
     
     print("オブジェクト読み込みをキャンセルしました")
 
+# --- アップロード機能（ブラウザタブ用） ---
+
+class UploadSettingsDialog(tk.Toplevel):
+    """アップロード設定ダイアログ"""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("アップロード設定")
+        self.geometry("450x350")
+        self.resizable(False, False)
+        self.result = None
+        
+        # モーダル設定
+        self.transient(parent)
+        self.grab_set()
+        
+        # メインフレーム
+        main_frame = tk.Frame(self, padx=20, pady=20)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+        
+        # 1. 対象選択
+        tk.Label(main_frame, text="1. アップロード対象", font=("Arial", 10, "bold")).pack(anchor="w", pady=(0, 5))
+        self.target_type = tk.StringVar(value="file")
+        target_frame = tk.Frame(main_frame)
+        target_frame.pack(fill=tk.X, pady=(0, 15))
+        tk.Radiobutton(target_frame, text="ファイル", variable=self.target_type, value="file").pack(side=tk.LEFT, padx=10)
+        tk.Radiobutton(target_frame, text="フォルダ", variable=self.target_type, value="folder").pack(side=tk.LEFT, padx=10)
+        
+        # 2. ストレージクラス
+        tk.Label(main_frame, text="2. ストレージクラス", font=("Arial", 10, "bold")).pack(anchor="w", pady=(0, 5))
+        self.storage_class = tk.StringVar(value="STANDARD")
+        sc_frame = tk.Frame(main_frame)
+        sc_frame.pack(fill=tk.X, pady=(0, 15))
+        
+        # ストレージクラスの選択肢（表示名と値のマッピング）
+        self.sc_map = {v: k for k, v in storage_classes.items()}
+        sc_combo = ttk.Combobox(sc_frame, textvariable=self.storage_class, state="readonly", width=40)
+        sc_combo['values'] = list(storage_classes.values())
+        sc_combo.pack(fill=tk.X)
+        
+        # 説明ラベル
+        self.sc_desc_label = tk.Label(sc_frame, text=self.sc_map.get("STANDARD", ""), font=("Arial", 8), fg="gray")
+        self.sc_desc_label.pack(anchor="w")
+        
+        def on_sc_change(event):
+            val = self.storage_class.get()
+            self.sc_desc_label.config(text=self.sc_map.get(val, ""))
+        sc_combo.bind("<<ComboboxSelected>>", on_sc_change)
+        
+        # 3. 重複時の動作（モード）
+        tk.Label(main_frame, text="3. 重複時の動作", font=("Arial", 10, "bold")).pack(anchor="w", pady=(0, 5))
+        self.upload_mode = tk.StringVar(value="overwrite")
+        mode_frame = tk.Frame(main_frame)
+        mode_frame.pack(fill=tk.X, pady=(0, 15))
+        
+        modes = [
+            ("上書き (常にアップロード)", "overwrite"),
+            ("差分のみ (サイズが異なる場合のみ)", "sync"),
+            ("スキップ (同名ファイルは無視)", "skip")
+        ]
+        
+        for text, val in modes:
+            tk.Radiobutton(mode_frame, text=text, variable=self.upload_mode, value=val).pack(anchor="w")
+            
+        # ボタン
+        btn_frame = tk.Frame(self, pady=10)
+        btn_frame.pack(side=tk.BOTTOM, fill=tk.X)
+        
+        tk.Button(btn_frame, text="キャンセル", command=self.destroy).pack(side=tk.RIGHT, padx=10)
+        tk.Button(btn_frame, text="次へ（ファイル選択）", command=self.on_ok, bg="#0078D7", fg="white").pack(side=tk.RIGHT, padx=10)
+        
+        # ウィンドウを中央に配置
+        self.update_idletasks()
+        width = self.winfo_width()
+        height = self.winfo_height()
+        x = (self.winfo_screenwidth() // 2) - (width // 2)
+        y = (self.winfo_screenheight() // 2) - (height // 2)
+        self.geometry('{}x{}+{}+{}'.format(width, height, x, y))
+
+    def on_ok(self):
+        self.result = {
+            "target_type": self.target_type.get(),
+            "storage_class": self.storage_class.get(),
+            "mode": self.upload_mode.get()
+        }
+        self.destroy()
+
+def upload_from_browser():
+    """ブラウザタブからのアップロード処理"""
+    if not current_bucket:
+        messagebox.showwarning("警告", "バケットが選択されていません。")
+        return
+
+    # 設定ダイアログを表示
+    dialog = UploadSettingsDialog(root)
+    root.wait_window(dialog)
+    
+    if not dialog.result:
+        return
+        
+    settings = dialog.result
+    target_type = settings["target_type"]
+    storage_class = settings["storage_class"]
+    mode = settings["mode"]
+    
+    # ファイル/フォルダ選択
+    if target_type == "file":
+        files = filedialog.askopenfilenames(title="アップロードするファイルを選択")
+        if not files:
+            return
+        upload_items_browser(files, is_folder=False, storage_class=storage_class, mode=mode)
+    else:
+        folder = filedialog.askdirectory(title="アップロードするフォルダを選択")
+        if not folder:
+            return
+        upload_items_browser([folder], is_folder=True, storage_class=storage_class, mode=mode)
+
+def upload_items_browser(items, is_folder, storage_class, mode):
+    """ブラウザタブ用のアップロード実行処理"""
+    upload_window = tk.Toplevel(root)
+    upload_window.title("アップロード中...")
+    upload_window.geometry("400x150")
+    
+    lbl = tk.Label(upload_window, text="準備中...", padx=20, pady=20)
+    lbl.pack()
+    
+    pb = ttk.Progressbar(upload_window, orient="horizontal", length=300, mode="determinate")
+    pb.pack(pady=10)
+    
+    def worker():
+        try:
+            s3_prefix = current_path
+            total_files = 0
+            processed_files = 0
+            
+            # ファイル数カウント
+            file_list = []
+            if is_folder:
+                for folder in items:
+                    for root_dir, _, files in os.walk(folder):
+                        for file in files:
+                            local_path = os.path.join(root_dir, file)
+                            # S3パスの計算
+                            rel_path = os.path.relpath(local_path, os.path.dirname(folder))
+                            rel_path = rel_path.replace(os.sep, '/')
+                            
+                            # プレフィックス結合
+                            parts = [p.strip('/') for p in [s3_prefix, rel_path] if p and p.strip('/')]
+                            s3_key = '/'.join(parts)
+                            
+                            file_list.append((local_path, s3_key))
+            else:
+                for file_path in items:
+                    file_name = os.path.basename(file_path)
+                    # プレフィックス結合
+                    parts = [p.strip('/') for p in [s3_prefix, file_name] if p and p.strip('/')]
+                    s3_key = '/'.join(parts)
+                    file_list.append((file_path, s3_key))
+            
+            total_files = len(file_list)
+            
+            # 既存ファイルチェック（Sync/Skipモード用）
+            existing_objects = {}
+            if mode in ["sync", "skip"]:
+                lbl.config(text="既存ファイルをチェック中...")
+                try:
+                    paginator = s3_client.get_paginator('list_objects_v2')
+                    check_prefix = s3_prefix
+                    for page in paginator.paginate(Bucket=current_bucket, Prefix=check_prefix):
+                        if 'Contents' in page:
+                            for obj in page['Contents']:
+                                existing_objects[obj['Key']] = obj['Size']
+                except Exception as e:
+                    print(f"既存チェックエラー: {e}")
+            
+            # アップロード実行
+            for local_path, s3_key in file_list:
+                processed_files += 1
+                file_name = os.path.basename(local_path)
+                
+                # モード判定
+                should_upload = True
+                if mode == "skip":
+                    if s3_key in existing_objects:
+                        should_upload = False
+                        print(f"スキップ: {s3_key}")
+                elif mode == "sync":
+                    if s3_key in existing_objects:
+                        local_size = os.path.getsize(local_path)
+                        remote_size = existing_objects[s3_key]
+                        if local_size == remote_size:
+                            should_upload = False
+                            print(f"同期スキップ: {s3_key}")
+                
+                if should_upload:
+                    lbl.config(text=f"アップロード中 ({processed_files}/{total_files}):\n{file_name}")
+                    s3_client.upload_file(
+                        local_path,
+                        current_bucket,
+                        s3_key,
+                        Config=config,
+                        ExtraArgs={'StorageClass': storage_class}
+                    )
+                
+                # 進捗更新
+                if total_files > 0:
+                    progress = (processed_files / total_files) * 100
+                    pb['value'] = progress
+                upload_window.update_idletasks()
+            
+            lbl.config(text="完了しました！")
+            root.after(1000, upload_window.destroy)
+            root.after(1500, lambda: refresh_objects_async()) # リスト更新
+            
+        except Exception as e:
+            messagebox.showerror("エラー", f"アップロード中にエラーが発生しました:\n{e}")
+            upload_window.destroy()
+
+    threading.Thread(target=worker, daemon=True).start()
+
 def search_objects():
     """オブジェクトを検索"""
+    search_term = search_entry.get().lower()
+    if not search_term:
+        # 検索語句がない場合は何もしない（警告も出さない）
+        return
+
     if not current_bucket:
         messagebox.showwarning("警告", "バケットを選択してください。")
         return
-    
-    search_term = search_entry.get().lower()
     if not search_term:
-        refresh_objects()
+        refresh_objects_async()
         return
     
     try:
         global current_path, object_list
         current_path = path_entry.get()
-        all_objects = list_objects(current_bucket, current_path)
+        # 検索時は多めに取得したいが、とりあえずデフォルト動作
+        all_objects, _ = list_objects(current_bucket, current_path, max_items=5000)
         
         # 検索結果をフィルタリング
         filtered_objects = [obj for obj in all_objects if search_term in obj['name'].lower()]
@@ -2458,7 +3204,7 @@ def on_double_click(event):
             new_path = obj['path']
             path_entry.delete(0, tk.END)
             path_entry.insert(0, new_path)
-            refresh_objects()
+            refresh_objects_async()
             break
 
 tree.bind('<Double-1>', on_double_click)

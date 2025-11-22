@@ -58,3 +58,7 @@ backup_tool_start_secure.sh
 # バックアップファイル
 *.bak
 *.backup
+
+# その他
+tatus
+*.code-workspace
